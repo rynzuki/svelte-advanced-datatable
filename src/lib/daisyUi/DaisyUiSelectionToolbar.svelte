@@ -1,12 +1,18 @@
 <script lang="ts">
     import type { DataTableAction } from '$lib/types/DataTableAction.js';
+    import type { SelectionId } from '$lib/types/SelectionId.js';
     import {
         actionRunnerContext,
         configContext,
+        dataSourceContext,
         messageFormatterContext,
         selectionContext
     } from '$lib/util/context.js';
-    import { resolveActionLabel } from '$lib/util/actionLabelUtil.js';
+    import {
+        groupActions,
+        resolveActionLabel,
+        resolveBulkActionLabel
+    } from '$lib/util/actionLabelUtil.js';
     import { attachDetailsAutoClose } from '$lib/util/detailsAutoClose.svelte.js';
     import MoreVerticalIcon from '$lib/daisyUi/icons/MoreVerticalIcon.svelte';
     import XIcon from '$lib/daisyUi/icons/XIcon.svelte';
@@ -16,6 +22,20 @@
     const config = $derived(configContext.get().current);
     const format = $derived(messageFormatterContext.get().current);
     const runner = $derived(actionRunnerContext.get().current);
+    const dataSource = $derived(dataSourceContext.get().current);
+
+    /** Subset of the current selection that is also loaded into the active
+     * page — passed to `isDisabled` so a predicate can inspect whatever rows
+     * the consumer can actually see (cross-page selections only contribute
+     * `ids`). Mirrors the shape produced by `onSelectionChange.loadedItems`. */
+    const loadedSelectedItems = $derived.by(() => {
+        const items = (dataSource.queryResult.data?.items ?? []) as Record<string, unknown>[];
+        if (selection.count === 0) return [] as Record<string, unknown>[];
+        const idSet = new Set(selection.ids);
+        return items.filter((item) =>
+            idSet.has(item[config.dataUniquePropertyKey] as SelectionId)
+        );
+    });
 
     /** Bulk-eligible actions — only those with an `onMulti` handler and not
      * hidden in bulk context. The user opted into ID-only handlers, so
@@ -38,6 +58,8 @@
     const overflowActions = $derived(
         bulkActions.filter((action) => !primaryButtons.includes(action))
     );
+
+    const overflowSections = $derived(groupActions(overflowActions, format));
 
     /** Toolbar visibility — driven entirely by the selection count, not by
      * `selectionEnabled`, so a consumer who hides the chrome but binds
@@ -82,7 +104,23 @@
         }
     }
 
-    async function invoke(action: DataTableAction<Record<string, unknown>>): Promise<void> {
+    function disabledReasonFor(
+        action: DataTableAction<Record<string, unknown>>
+    ): string | false {
+        return (
+            action.isDisabled?.({
+                kind: 'bulk',
+                ids: selection.ids,
+                loadedItems: loadedSelectedItems
+            }) ?? false
+        );
+    }
+
+    async function invoke(
+        action: DataTableAction<Record<string, unknown>>,
+        disabledReason: string | false
+    ): Promise<void> {
+        if (disabledReason !== false) return;
         overflowDetailsEl?.removeAttribute('open');
         await runner.invoke(action, { kind: 'bulk', ids: selection.ids });
     }
@@ -90,7 +128,7 @@
 
 {#if visible}
     <div
-        class="datatable-selection-toolbar bg-base-200 flex flex-wrap items-center gap-2 rounded-md px-2 py-1"
+        class="datatable-selection-toolbar bg-base-200 flex flex-nowrap items-center gap-2 rounded-md px-2 py-1 whitespace-nowrap"
         role="region"
         aria-label="Selection actions"
         in:fade|local={{ duration: 120 }}
@@ -99,14 +137,18 @@
         <span class="text-sm font-medium whitespace-nowrap">{selectedCountLabel}</span>
 
         {#each primaryButtons as action (action.key)}
-            {@const label = resolveActionLabel(config, format, action.key, action.key)}
+            {@const label = resolveBulkActionLabel(config, format, action, selection.count)}
             {@const Icon = action.icon}
+            {@const disabledReason = disabledReasonFor(action)}
+            {@const isDisabled = disabledReason !== false}
             <button
                 type="button"
                 class={variantBtnClass(action.variant)}
-                onclick={() => invoke(action)}
-                aria-label={label}
-                title={label}
+                disabled={isDisabled}
+                aria-disabled={isDisabled || undefined}
+                onclick={() => invoke(action, disabledReason)}
+                aria-label={isDisabled ? `${label} — ${disabledReason}` : label}
+                title={isDisabled ? disabledReason : label}
             >
                 {#if Icon}
                     <span class="action-icon" aria-hidden="true"><Icon /></span>
@@ -132,21 +174,38 @@
                     </span>
                 </summary>
                 <ul class="menu dropdown-content bg-base-100 rounded-box z-50 mt-1 w-52 p-2 shadow">
-                    {#each overflowActions as action (action.key)}
-                        {@const label = resolveActionLabel(config, format, action.key, action.key)}
-                        {@const Icon = action.icon}
-                        <li>
-                            <button
-                                type="button"
-                                class={variantMenuClass(action.variant)}
-                                onclick={() => invoke(action)}
-                            >
-                                {#if Icon}
-                                    <span class="action-icon" aria-hidden="true"><Icon /></span>
-                                {/if}
-                                <span>{label}</span>
-                            </button>
-                        </li>
+                    {#each overflowSections as section, sectionIndex (section.label ?? '__ungrouped__')}
+                        {#if section.label !== null}
+                            <li class="menu-title">
+                                <span>{section.label}</span>
+                            </li>
+                        {:else if sectionIndex > 0}
+                            <li><hr class="border-base-content/10 my-1" /></li>
+                        {/if}
+                        {#each section.actions as action (action.key)}
+                            {@const label = resolveBulkActionLabel(config, format, action, selection.count)}
+                            {@const Icon = action.icon}
+                            {@const disabledReason = disabledReasonFor(action)}
+                            {@const isDisabled = disabledReason !== false}
+                            <li class:disabled={isDisabled}>
+                                <button
+                                    type="button"
+                                    class={variantMenuClass(action.variant)}
+                                    disabled={isDisabled}
+                                    title={isDisabled ? disabledReason : undefined}
+                                    aria-disabled={isDisabled || undefined}
+                                    onclick={() => invoke(action, disabledReason)}
+                                >
+                                    {#if Icon}
+                                        <span class="action-icon" aria-hidden="true"><Icon /></span>
+                                    {/if}
+                                    <span>{label}</span>
+                                    {#if isDisabled}
+                                        <span class="sr-only">({disabledReason})</span>
+                                    {/if}
+                                </button>
+                            </li>
+                        {/each}
                     {/each}
                 </ul>
             </details>

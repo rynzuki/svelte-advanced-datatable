@@ -6,7 +6,8 @@
         configContext,
         messageFormatterContext
     } from '$lib/util/context.js';
-    import { resolveActionLabel } from '$lib/util/actionLabelUtil.js';
+    import { groupActions, resolveActionLabel } from '$lib/util/actionLabelUtil.js';
+    import { formatShortcut } from '$lib/util/actionShortcutUtil.js';
     import { attachDetailsAutoClose } from '$lib/util/detailsAutoClose.svelte.js';
     import MoreVerticalIcon from '$lib/daisyUi/icons/MoreVerticalIcon.svelte';
 
@@ -33,6 +34,8 @@
             .filter((action) => action.rowVisible?.(item) ?? true)
     );
 
+    const rowActionSections = $derived(groupActions(rowActions, format));
+
     const triggerAriaLabel = $derived(resolveActionLabel(config, format, 'rowActions', 'Actions'));
 
     /** Native <details> dropdown — closing it requires removing the `open`
@@ -53,7 +56,11 @@
         }
     }
 
-    async function onActionClick(action: DataTableAction<Record<string, unknown>>): Promise<void> {
+    async function onActionClick(
+        action: DataTableAction<Record<string, unknown>>,
+        disabledReason: string | false
+    ): Promise<void> {
+        if (disabledReason !== false) return;
         detailsEl?.removeAttribute('open');
         await runner.invoke(action, { kind: 'row', item, id });
     }
@@ -80,23 +87,45 @@
                 <MoreVerticalIcon />
             </summary>
             <ul class="menu dropdown-content bg-base-100 rounded-box z-50 w-52 p-2 shadow">
-                {#each rowActions as action (action.key)}
-                    {@const label = resolveActionLabel(config, format, action.key, action.key)}
-                    {@const Icon = action.icon}
-                    <li>
-                        <button
-                            type="button"
-                            class={variantClass(action.variant)}
-                            onclick={() => onActionClick(action)}
-                        >
-                            {#if Icon}
-                                <span class="row-action-icon" aria-hidden="true">
-                                    <Icon />
-                                </span>
-                            {/if}
-                            <span>{label}</span>
-                        </button>
-                    </li>
+                {#each rowActionSections as section, sectionIndex (section.label ?? '__ungrouped__')}
+                    {#if section.label !== null}
+                        <li class="menu-title">
+                            <span>{section.label}</span>
+                        </li>
+                    {:else if sectionIndex > 0}
+                        <li><hr class="border-base-content/10 my-1" /></li>
+                    {/if}
+                    {#each section.actions as action (action.key)}
+                        {@const label = resolveActionLabel(config, format, action.key, action.key)}
+                        {@const Icon = action.icon}
+                        {@const disabledReason = action.isDisabled?.({ kind: 'row', item }) ?? false}
+                        {@const isDisabled = disabledReason !== false}
+                        <li class:disabled={isDisabled}>
+                            <button
+                                type="button"
+                                class={variantClass(action.variant)}
+                                disabled={isDisabled}
+                                title={isDisabled ? disabledReason : undefined}
+                                aria-disabled={isDisabled || undefined}
+                                onclick={() => onActionClick(action, disabledReason)}
+                            >
+                                {#if Icon}
+                                    <span class="row-action-icon" aria-hidden="true">
+                                        <Icon />
+                                    </span>
+                                {/if}
+                                <span>{label}</span>
+                                {#if action.shortcut}
+                                    <kbd class="ml-auto font-mono text-xs opacity-60">
+                                        {formatShortcut(action.shortcut)}
+                                    </kbd>
+                                {/if}
+                                {#if isDisabled}
+                                    <span class="sr-only">({disabledReason})</span>
+                                {/if}
+                            </button>
+                        </li>
+                    {/each}
                 {/each}
             </ul>
         </details>

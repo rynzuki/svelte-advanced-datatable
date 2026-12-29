@@ -4,6 +4,9 @@
     import type { CustomSnippetProps } from '$lib/dataComponent/CustomComponentTypeProperties.js';
     import type { IDataSource } from '$lib/dataSource/IDataSource.js';
     import DataTable from '$lib/internal/index.js';
+    import { ContextMenuState } from '$lib/internal/contextMenuState.svelte.js';
+    import { LiveAnnouncer } from '$lib/internal/liveAnnouncer.svelte.js';
+    import { RowFocusState } from '$lib/internal/rowFocusState.svelte.js';
     import { SelectionState } from '$lib/internal/selectionState.svelte.js';
     import { createPersistedState, createStores, registerNamespaceCollisions } from '$lib/persistence/index.js';
     import type { DataTableConfig, FullDataTableConfig } from '$lib/types/DataTableConfig.js';
@@ -11,9 +14,12 @@
     import {
         actionRunnerContext,
         configContext,
+        contextMenuContext,
         dataSourceContext,
+        liveAnnouncerContext,
         messageFormatterContext,
         rowActionsColumnEnabledContext,
+        rowFocusContext,
         selectionContext,
         selectionEnabledContext,
         type ActionRunner
@@ -22,6 +28,8 @@
     import { clamp } from '$lib/util/generalUtil.js';
     import { createMessageFormatter } from '$lib/util/messageFormatterUtil.svelte.js';
     import { invokeAction, type ActionInvocation } from '$lib/util/invokeAction.js';
+    import { extendSelectionRange } from '$lib/util/selectionRangeUtil.js';
+    import { matchesShortcut, parseShortcut } from '$lib/util/actionShortcutUtil.js';
     import type { DataTableAction } from '$lib/types/DataTableAction.js';
     import type { SelectionId } from '$lib/types/SelectionId.js';
     import { untrack } from 'svelte';
@@ -29,12 +37,14 @@
     import { flip } from 'svelte/animate';
     import { box } from 'svelte-toolbelt';
     import type { ClassValue } from 'svelte/elements';
-    import { fade } from 'svelte/transition';
+    import { fade, slide } from 'svelte/transition';
     import type { ThemeSize } from '../../routes/util/type/Theme.js';
+    import DaisyUiContextMenu from './DaisyUiContextMenu.svelte';
     import DaisyUiDataRow from './DaisyUiDataRow.svelte';
     import DaisyUiDataTableExport from './DaisyUiDataTableExport.svelte';
     import DaisyUiDataTablePagination from './DaisyUiDataTablePagination.svelte';
     import DaisyUiDataTableSettings from './DaisyUiDataTableSettings.svelte';
+    import DaisyUiLiveRegion from './DaisyUiLiveRegion.svelte';
     import DaisyUiRowActionsHeaderCell from './DaisyUiRowActionsHeaderCell.svelte';
     import DaisyUiSelectionHeaderCell from './DaisyUiSelectionHeaderCell.svelte';
     import DaisyUiSelectionToolbar from './DaisyUiSelectionToolbar.svelte';
@@ -76,9 +86,33 @@
          */
         stickyHeader?: boolean | 'page' | 'container';
 
+        /**
+         * Override class for the outer header bar (`.datatable-header`). Use
+         * this to swap the default flex layout when the built-in slots can't
+         * accommodate your filter widgets — e.g. pass `'grid grid-cols-[1fr_auto] gap-2'`
+         * to lock pagination to the right column regardless of filter width.
+         * The default layout is a row flex that wraps below `md`.
+         */
+        headerClass?: string;
+
+        /** Slot at the very start of the header's left cluster, before the
+         * search field. Use for titles, status badges, primary filters. */
         headerFirst?: Snippet;
+        /** Between the search field and any custom middle filters. */
         headerAfterSearch?: Snippet;
+        /** Centre / main filter area. Grows with the available space; wraps
+         * within the left cluster when the header is too narrow rather than
+         * pushing the right cluster (pagination, export, settings) onto a
+         * new row. */
         headerMiddle?: Snippet;
+        /** Slot inside the right cluster, before the pagination text +
+         * pagination buttons. Use for a "loading dot" or compact filter
+         * tied to the data fetch. */
+        headerBeforePagination?: Snippet;
+        /** Slot at the very end of the right cluster, after export and
+         * settings. Use for a global "primary action" button that belongs
+         * with the toolbar visually. */
+        headerEnd?: Snippet;
 
         /**
          * Slot rendered when the data source returns zero rows (and is not
@@ -99,6 +133,34 @@
          * Useful for app-specific switches (e.g. "show archived").
          */
         settingsExtra?: Snippet;
+
+        /**
+         * Extra menu items rendered above the auto-generated action list
+         * inside the right-click / long-press context menu. Use it to
+         * splice in app-specific entries (e.g. "Open in new tab",
+         * "Copy ID") that don't fit the `DataTableAction` shape.
+         *
+         * Receives the active invocation — `kind: 'row'` carries the row
+         * `item` plus its `id`; `kind: 'bulk'` carries the selected `ids`
+         * and the subset currently loaded into the active page. Call
+         * `close()` from a click handler to dismiss the menu after acting.
+         *
+         * Rendered with a divider between the extras and the auto list
+         * when both are present; the slot is hidden when the menu has no
+         * actions and no extras to show.
+         */
+        contextMenuExtra?: Snippet<
+            [
+                {
+                    kind: 'row' | 'bulk';
+                    item?: Record<string, unknown>;
+                    id?: SelectionId;
+                    ids: SelectionId[];
+                    loadedItems: Record<string, unknown>[];
+                    close: () => void;
+                }
+            ]
+        >;
 
         initialState?: DataTableState;
         captureState?: (state: DataTableState) => void;
@@ -132,12 +194,16 @@
         hoverable = true,
         stickyHeader = true,
         class: classExport,
+        headerClass,
         headerFirst,
         headerAfterSearch,
         headerMiddle,
+        headerBeforePagination,
+        headerEnd,
         empty,
         errorState,
         settingsExtra,
+        contextMenuExtra,
         initialState,
         captureState,
         selectedIds = $bindable<SelectionId[]>([]),
@@ -265,6 +331,38 @@
     rowActionsColumnEnabledContext.set(box.with(() => rowActionsColumnEnabled));
     actionRunnerContext.set(box.with(() => actionRunner));
 
+    /** Roving-tabindex focus tracker. One instance per table, exposed via
+     * context so `DaisyUiDataRow` can read the focused index without prop
+     * drilling. Lives outside the snippet so it survives re-renders driven
+     * by data-source updates. */
+    const rowFocus = new RowFocusState();
+    rowFocusContext.set(box.with(() => rowFocus));
+
+    /** Single right-click / long-press context menu for this table. The
+     * `<DaisyUiContextMenu />` component below subscribes via context;
+     * rows publish open events via the same context. */
+    const contextMenu = new ContextMenuState<Record<string, unknown>>();
+    contextMenuContext.set(
+        box.with(() => contextMenu as ContextMenuState<unknown>)
+    );
+
+    /** Polite ARIA live-region producer. Drives the sr-only
+     * `<DaisyUiLiveRegion />` mounted at the table root for sort + search
+     * announcements. */
+    const announcer = new LiveAnnouncer();
+    liveAnnouncerContext.set(box.with(() => announcer));
+
+    /** Reset the focused row whenever the visible page changes — otherwise
+     * paginating from page 3 with row 8 focused would land on page 4 with
+     * stale focus past the new items array. Reads `currentPage` and the
+     * length of the items array; `untrack` on the reset itself keeps the
+     * effect a one-way listener. */
+    $effect(() => {
+        tableState.currentPage;
+        currentPageItems.length;
+        untrack(() => rowFocus.reset());
+    });
+
     const searchQuery = $derived.by(() => {
         try {
             return config.searchParser.parseSearchQuery(tableState.searchInput);
@@ -281,6 +379,32 @@
             lastObservedSearchInput = tableState.searchInput;
             tableState.currentPage = 1;
         }
+    });
+
+    /** Announce result count to assistive tech once the search input has
+     * actually changed and the data source has settled with a totalCount.
+     * Bound to `searchInput`, not to every data refresh — pagination and
+     * sort changes don't re-announce. The comparison is against the last
+     * *announced* search input (not the keystroke input) so a debounced
+     * data source only triggers one announcement per finished query. */
+    let lastAnnouncedSearch: string | null = null;
+    $effect(() => {
+        const searchInput = tableState.searchInput;
+        const total = dataSource.queryResult.data?.totalCount;
+        if (total === undefined) return;
+        if (searchInput === lastAnnouncedSearch) return;
+        if (lastAnnouncedSearch === null) {
+            lastAnnouncedSearch = searchInput;
+            return;
+        }
+        lastAnnouncedSearch = searchInput;
+        const fallback = total === 1 ? '1 result' : `${total} results`;
+        announcer.announce(
+            format('dataTable.aria.searchResults', {
+                default: fallback,
+                values: { count: total }
+            }) ?? fallback
+        );
     });
 
     // Same page-1 reset for items-per-page changes — otherwise switching from
@@ -339,6 +463,15 @@
         if (tableState.sortColumnKey === key && tableState.sortDirection) return tableState.sortDirection;
         const entry = tableState.additionalSort.find((entry) => entry.column === key);
         return entry ? entry.direction : false;
+    }
+
+    /** ARIA-sort value for a header cell. `'none'` is the default per spec
+     * — applied to every sortable header that isn't currently sorted. */
+    function ariaSortFor(key: string): 'ascending' | 'descending' | 'none' {
+        const dir = sortDirectionFor(key);
+        if (dir === 'asc') return 'ascending';
+        if (dir === 'desc') return 'descending';
+        return 'none';
     }
 
     /** Move a column up or down in the persisted order. Operates on the
@@ -584,6 +717,194 @@
             additionalSort: tableState.additionalSort
         })
     );
+
+    /**
+     * Roving-tabindex keyboard handler. Wired to the <table> element inside
+     * the snippet so it has access to the live items array, total page
+     * count, and modal-toggle callback without prop-drilling them through
+     * context. Plain rows handle arrow / Home / End / PageUp / PageDown
+     * navigation, plus Space (toggle selection), Shift+Space (extend
+     * selection from anchor), and Enter (default action). Typing into a
+     * cell-embedded input or contenteditable falls through to default
+     * behaviour.
+     */
+    function handleTableKeydown(
+        event: KeyboardEvent,
+        items: readonly Record<string, unknown>[],
+        pageCount: number,
+        open: (index: number) => void
+    ): void {
+        const total = items.length;
+        if (total <= 0) return;
+        const target = event.target as HTMLElement | null;
+        if (!target) return;
+        // Don't steal keys from text-entry widgets nested inside cells.
+        if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+
+        switch (event.key) {
+            case 'ArrowDown':
+                rowFocus.move(1, total);
+                event.preventDefault();
+                return;
+            case 'ArrowUp':
+                rowFocus.move(-1, total);
+                event.preventDefault();
+                return;
+            case 'Home':
+                rowFocus.setIndex(0, total);
+                event.preventDefault();
+                return;
+            case 'End':
+                rowFocus.setIndex(total - 1, total);
+                event.preventDefault();
+                return;
+            case 'PageDown':
+                if (pageCount > 0 && tableState.currentPage < pageCount) {
+                    tableState.currentPage += 1;
+                    event.preventDefault();
+                }
+                return;
+            case 'PageUp':
+                if (tableState.currentPage > 1) {
+                    tableState.currentPage -= 1;
+                    event.preventDefault();
+                }
+                return;
+            case ' ':
+                if (!selectionEnabled) return;
+                if (event.shiftKey) {
+                    extendSelectionFromAnchor(items);
+                } else {
+                    toggleSelectionAtFocus(items);
+                }
+                event.preventDefault();
+                return;
+            case 'Enter':
+                triggerDefaultAction(items, open, target);
+                event.preventDefault();
+                return;
+        }
+
+        if (dispatchActionShortcut(event, items)) return;
+    }
+
+    /** Match the keydown event against `config.actions[].shortcut`.
+     * First-match-wins (config-array order). Returns `true` when an action
+     * was dispatched (or matched-but-disabled and silently swallowed) so
+     * the caller knows the event was consumed. Run after the built-in
+     * keys above so reserved navigation keys always win. */
+    function dispatchActionShortcut(
+        event: KeyboardEvent,
+        items: readonly Record<string, unknown>[]
+    ): boolean {
+        const actions = config.actions as DataTableAction<Record<string, unknown>>[];
+        for (const action of actions) {
+            if (!action.shortcut) continue;
+            let parsed;
+            try {
+                parsed = parseShortcut(action.shortcut);
+            } catch {
+                continue;
+            }
+            if (!matchesShortcut(event, parsed)) continue;
+
+            const useBulk = selection.count > 1 && action.onMulti !== undefined;
+            if (useBulk) {
+                const ids = selection.ids;
+                const idSet = new Set(ids);
+                const loadedItems = items.filter((row) =>
+                    idSet.has(row[config.dataUniquePropertyKey] as SelectionId)
+                );
+                const reason = action.isDisabled?.({ kind: 'bulk', ids, loadedItems }) ?? false;
+                event.preventDefault();
+                if (reason !== false) return true;
+                void actionRunner.invoke(action, { kind: 'bulk', ids });
+                return true;
+            }
+
+            const item = items[rowFocus.focusedIndex];
+            if (!item) return false;
+            if (!action.onSingle && !action.onMulti) return false;
+            const id = item[config.dataUniquePropertyKey] as SelectionId;
+            const reason = action.isDisabled?.({ kind: 'row', item }) ?? false;
+            event.preventDefault();
+            if (reason !== false) return true;
+            void actionRunner.invoke(action, { kind: 'row', item, id });
+            return true;
+        }
+        return false;
+    }
+
+    /** Toggle selection on the focused row + reset the Shift-anchor to it.
+     * Mirrors a plain checkbox click. No-op for rows the consumer marked
+     * non-selectable via `selection.selectableRows`. */
+    function toggleSelectionAtFocus(items: readonly Record<string, unknown>[]): void {
+        const item = items[rowFocus.focusedIndex];
+        if (!item) return;
+        if (!selection.isItemSelectable(item)) return;
+        const id = item[config.dataUniquePropertyKey] as SelectionId;
+        selection.toggle(id);
+        rowFocus.anchor = rowFocus.focusedIndex;
+    }
+
+    /** Additive range select from the Shift-anchor to the focused row. The
+     * anchor is set on plain Space (above) and on plain row clicks; if no
+     * anchor exists yet (consumer just landed via Tab/Arrow) the focused
+     * row alone is toggled instead. Off-page selections are preserved. */
+    function extendSelectionFromAnchor(items: readonly Record<string, unknown>[]): void {
+        if (rowFocus.anchor === null) {
+            toggleSelectionAtFocus(items);
+            return;
+        }
+        extendSelectionRange(
+            selection as SelectionState<unknown>,
+            items,
+            rowFocus.anchor,
+            rowFocus.focusedIndex,
+            config.dataUniquePropertyKey
+        );
+    }
+
+    /** Enter on a focused row — the keyboard equivalent of a row click.
+     * Mirrors `onItemClick` > `modalComponent` > `buildItemUrl` priority
+     * used by `InternalDataRow.rowOnClick` (cases 1-2) and the cell-level
+     * `<a href>` wrapping (case 3). For the link case we click the first
+     * `<a href>` inside the row so Ctrl/Meta-Enter routes through the same
+     * browser handling as Ctrl/Meta-click. */
+    function triggerDefaultAction(
+        items: readonly Record<string, unknown>[],
+        open: (index: number) => void,
+        target: HTMLElement
+    ): void {
+        const item = items[rowFocus.focusedIndex];
+        if (!item) return;
+        // FullDataTableConfig types these as required because they hang off
+        // `Required<…>`, but `mergeDataTableConfigDefaults` actually leaves
+        // them undefined when the consumer doesn't supply them — so the
+        // truthy checks below need an explicit cast to be honest about the
+        // runtime shape.
+        const onItemClick = config.onItemClick as ((item: unknown) => void) | undefined;
+        const modalComponent = config.modalComponent as unknown;
+        const buildItemUrl = config.buildItemUrl as ((item: unknown) => string) | undefined;
+        if (onItemClick) {
+            onItemClick(item);
+            return;
+        }
+        if (modalComponent) {
+            const isCurrentlyOpen = tableState.currentOpenIndex === rowFocus.focusedIndex;
+            open(isCurrentlyOpen ? -1 : rowFocus.focusedIndex);
+            return;
+        }
+        if (buildItemUrl) {
+            const row = target.closest<HTMLTableRowElement>('tr.datatable-row');
+            const link = row?.querySelector<HTMLAnchorElement>('a[href]');
+            if (link) {
+                link.click();
+            } else {
+                window.location.assign(buildItemUrl(item));
+            }
+        }
+    }
 </script>
 
 <DataTable.Root state={tableState} {searchQuery} {refreshNonce}>
@@ -597,24 +918,31 @@
         open,
         highlightedItemId
     })}
-        <div class="mb-3 flex w-full flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-row flex-wrap items-center gap-3">
+        <div
+            class={[
+                'datatable-header mb-3 flex w-full flex-row flex-wrap items-center justify-between gap-2 md:gap-3',
+                headerClass
+            ]}
+        >
+            <div
+                class="datatable-header-start flex min-w-0 flex-1 flex-row flex-wrap items-center gap-2 md:gap-3"
+            >
                 {@render headerFirst?.()}
                 {#if config.enableSearch}
                     <SearchField bind:searchInput={tableState.searchInput} />
                 {/if}
-                {#if selectionEnabled}
-                    <DaisyUiSelectionToolbar />
-                {/if}
                 {@render headerAfterSearch?.()}
                 {@render headerMiddle?.()}
             </div>
-            <div class="flex flex-row items-center justify-end gap-3">
+            <div
+                class="datatable-header-end flex flex-shrink-0 flex-row items-center justify-end gap-2 md:gap-3"
+            >
                 {#if queryResult.isLoading()}
                     <div in:fade|local={{ duration: 100 }} out:fade|local={{ duration: 300 }}>
                         <span class="loading loading-spinner"></span>
                     </div>
                 {/if}
+                {@render headerBeforePagination?.()}
                 {#if config.enablePagination && config.showTopPagination}
                     {#if itemAmount >= 0}
                         {@const startItemIndex = (tableState.currentPage - 1) * tableState.itemsPerPage + 1}
@@ -766,11 +1094,18 @@
                         {/if}
                     </div>
                 {/if}
+                {@render headerEnd?.()}
             </div>
         </div>
 
+        {#if selectionEnabled && selection.count > 0}
+            <div class="datatable-selection-band mb-3" transition:slide|local={{ duration: 150 }}>
+                <DaisyUiSelectionToolbar />
+            </div>
+        {/if}
+
         <div
-            class={['table-container', { 'overflow-x-auto': stickyHeaderMode !== 'page' }]}
+            class={['table-container overflow-x-auto']}
             bind:clientWidth={tableContainerWidth}
         >
             <table
@@ -789,6 +1124,13 @@
                     },
                     classExport
                 ]}
+                onkeydown={(event) =>
+                    handleTableKeydown(
+                        event,
+                        items as readonly Record<string, unknown>[],
+                        pageAmount,
+                        open
+                    )}
             >
                 {#if config.showTableHeader}
                     <thead>
@@ -806,14 +1148,42 @@
                                 {@const sortDir = sortDirectionFor(key)}
                                 {@const sortPriority = sortPriorityFor(key)}
                                 <th
+                                    scope="col"
+                                    aria-sort={colProp.sortable ? ariaSortFor(key) : undefined}
                                     class="datatable-th whitespace-normal"
                                     class:w-12={key === 'actions' && userFraction === undefined}
                                     style:width={renderedPx !== null ? `${renderedPx.toFixed(2)}px` : null}
                                     style:min-width={renderedPx !== null ? `${renderedPx.toFixed(2)}px` : null}
                                     data-column-key={key}
                                     animate:flip={{ duration: 200 }}
-                                    onclick={(event) =>
-                                        colProp.sortable && toggleSorting(key, event.shiftKey)}
+                                    onclick={(event) => {
+                                        if (!colProp.sortable) return;
+                                        toggleSorting(key, event.shiftKey);
+                                        const columnLabel =
+                                            format(`dataTable.${config.type}.${key}.label`, {
+                                                default: key
+                                            }) ?? key;
+                                        const dir = sortDirectionFor(key);
+                                        const dirLabel =
+                                            dir === 'asc'
+                                                ? (format('dataTable.aria.sortAscending', {
+                                                      default: 'ascending'
+                                                  }) ?? 'ascending')
+                                                : dir === 'desc'
+                                                  ? (format('dataTable.aria.sortDescending', {
+                                                        default: 'descending'
+                                                    }) ?? 'descending')
+                                                  : (format('dataTable.aria.sortNone', {
+                                                        default: 'unsorted'
+                                                    }) ?? 'unsorted');
+                                        const fallback = `Sorted by ${columnLabel}, ${dirLabel}`;
+                                        announcer.announce(
+                                            format('dataTable.aria.sortAnnouncement', {
+                                                default: fallback,
+                                                values: { column: columnLabel, direction: dirLabel }
+                                            }) ?? fallback
+                                        );
+                                    }}
                                 >
                                     <div class="flex flex-row items-center">
                                         <span class="mr-2">
@@ -881,7 +1251,7 @@
                     {:else}
                         {#each items as item, index (item[config.dataUniquePropertyKey])}
                             <DaisyUiDataRow
-                                state={tableState}
+                                tableState={tableState}
                                 {item}
                                 {index}
                                 {open}
@@ -921,9 +1291,21 @@
     {/snippet}
 </DataTable.Root>
 
+<DaisyUiContextMenu extra={contextMenuExtra} />
+<DaisyUiLiveRegion />
+
 <style>
     .table-container {
         width: 100%;
+    }
+
+    /* Roving-tabindex focus ring on the focused row. `outline-offset: -2px`
+       keeps the ring inside the row's bounding box so the surrounding
+       padding doesn't shift the layout when focus moves. Only applied for
+       keyboard focus to keep mouse interactions visually unchanged. */
+    .table-container :global(tr.datatable-row:focus-visible) {
+        outline: 2px solid var(--color-primary, currentColor);
+        outline-offset: -2px;
     }
 
     .table-container :global(td) {
